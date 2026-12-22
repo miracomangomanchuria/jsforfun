@@ -33,7 +33,7 @@ const QUERY_ONLY = false;
 const CLAIM_COMPLETED_TASKS = true;
 const CLAIM_SIGN_PACKAGE = true;
 
-const VERSION = '1.0.5';
+const VERSION = '1.0.6';
 const MEMBER_KEY = 'sysy_member_session_v1';
 const APP_KEY = 'sysy_app_capture_v1';
 const CHAVY_KEY = 'chavy_login_sfexpress';
@@ -260,6 +260,17 @@ function listTasks(call, session, channelType) {
   return call(LIST, body);
 }
 
+function taskListFrom(obj) {
+  const primary = obj.taskTitleLevels;
+  if (Array.isArray(primary) && primary.length) return { items: primary, field: 'taskTitleLevels' };
+  if (Array.isArray(obj.ESobj)) return { items: obj.ESobj, field: 'ESobj' };
+  return Array.isArray(primary) ? { items: primary, field: 'taskTitleLevels' } : null;
+}
+
+function isPendingBrowse(status, title, description) {
+  return (status === 0 || status === 2) && /浏览|停留/.test(title + ' ' + description);
+}
+
 async function runTasks(call, session, queryOnly) {
   const canClaim = CLAIM_COMPLETED_TASKS && !queryOnly;
   const channels = session.deviceId && canClaim ? ['1', '2', '3', '4'] : ['1'];
@@ -268,7 +279,7 @@ async function runTasks(call, session, queryOnly) {
   let listedGroups = 0;
   let failedGroups = 0;
   let missingLists = 0;
-  let missingIds = 0;
+  const missingFields = new Map();
   let expired = false;
   log(`任务中心 · 查询分组 ${channels.join('、')} · ${canClaim ? '领取待领奖励' : '仅查询'}`);
   for (const channel of channels) {
@@ -284,23 +295,25 @@ async function runTasks(call, session, queryOnly) {
       continue;
     }
     if (points === null) points = numeric(result.obj.totalPoint);
-    const items = result.obj.taskTitleLevels;
-    if (!Array.isArray(items)) {
+    const list = taskListFrom(result.obj);
+    if (!list) {
       missingLists += 1;
-      log(`任务分组 ${channel} · 服务端未返回任务列表字段 taskTitleLevels`);
+      log(`任务分组 ${channel} · 服务端未返回 taskTitleLevels 或 ESobj 数组`);
       continue;
     }
     listedGroups += 1;
-    log(`任务分组 ${channel} · 返回 ${items.length} 项`);
-    for (const task of items) {
+    log(`任务分组 ${channel} · ${list.field} 返回 ${list.items.length} 项`);
+    for (const task of list.items) {
       if (!task || typeof task !== 'object') continue;
       const ids = [task.strategyId, task.taskId, task.taskCode];
       const hasIds = ids.every((id) => (typeof id === 'number' && Number.isFinite(id)) || (typeof id === 'string' && id.trim()));
       const status = numeric(task.status);
       if (!hasIds) {
-        missingIds += 1;
-        const name = label(task.title || task.description) || '未命名任务';
-        log(`${name} · 缺少领取字段 · 状态 ${status ?? '未返回'}`);
+        const description = label(task.description);
+        const title = label(task.title) || description || '未命名任务';
+        const key = JSON.stringify([ids.map((id) => id == null ? '' : String(id)), title, status]);
+        if (!missingFields.has(key)) log(`${title} · 缺少领取字段 · 状态 ${status ?? '未返回'}`);
+        missingFields.set(key, { title, description, status });
         continue;
       }
       const key = JSON.stringify(ids.map(String));
@@ -322,7 +335,7 @@ async function runTasks(call, session, queryOnly) {
     else if (status === 3) alreadyClaimed += 1;
     else if (status === 0 || status === 2) {
       incomplete += 1;
-      if (title && (/浏览|停留/.test(title) || /浏览|停留/.test(description))) browseTitles.add(title);
+      if (title && isPendingBrowse(status, title, description)) browseTitles.add(title);
     } else {
       unknown += 1;
     }
@@ -370,12 +383,12 @@ async function runTasks(call, session, queryOnly) {
     if (alreadyClaimed) parts.push(`此前已领 ${alreadyClaimed} 项`);
     if (incomplete) parts.push(`未完成 ${incomplete} 项`);
     if (unknown) parts.push(`状态未识别 ${unknown} 项`);
-    if (missingIds) parts.push(`缺少领取字段 ${missingIds} 条`);
+    if (missingFields.size) parts.push(`缺少领取字段 ${missingFields.size} 项`);
     log(`任务中心 | ${parts.join(' · ')}`);
     if (canClaim) summary = expired ? '任务处理因会话失效中断' : ready.length ? '本次未领到任务积分' : '暂无待领任务积分';
     else summary = `只读查询 · ${ready.length} 项待领`;
-    if (!tasks.size && !missingIds) summary = '任务列表为空';
-    if (!tasks.size && missingIds) summary = '任务缺少领取字段';
+    if (!tasks.size && !missingFields.size) summary = '任务列表为空';
+    if (!tasks.size && missingFields.size) summary = '任务缺少领取字段';
   } else if (expired) {
     summary = '任务查询因会话失效中断';
   } else if (missingLists) {
@@ -390,6 +403,11 @@ async function runTasks(call, session, queryOnly) {
   if (listedGroups && (failedGroups || missingLists)) summary += ` · ${failedGroups + missingLists} 个分组无结果`;
   log(`任务奖励 | ${summary}`);
 
+  const skippedTitles = new Set();
+  for (const { title, description, status } of missingFields.values()) {
+    if (isPendingBrowse(status, title, description)) browseTitles.add(title);
+    else if (status !== 3) skippedTitles.add(title);
+  }
   let browse = '';
   if (browseTitles.size) {
     const titles = [...browseTitles];
@@ -415,7 +433,9 @@ async function runTasks(call, session, queryOnly) {
   if (balance) log(`积分 | ${balance}`);
   const names = [...new Set(rewardNames)];
   const rewards = names.slice(0, 3).join('、') + (names.length > 3 ? ` 等 ${names.length} 项` : '');
-  return { summary, rewards, browse, balance, expired };
+  const skippedNames = [...skippedTitles].filter((name) => !browseTitles.has(name));
+  const skipped = skippedNames.slice(0, 3).join('、') + (skippedNames.length > 3 ? ` 等 ${skippedNames.length} 项` : '');
+  return { summary, rewards, browse, skipped, balance, expired };
 }
 
 function useQueryMode() {
@@ -501,6 +521,7 @@ async function run(queryOnly) {
   if (tasks.balance) lines.push(`积分余额 · ${tasks.balance}`);
   if (packageResult) lines.push(`签到礼包 · ${packageResult}`);
   if (tasks.rewards) lines.push(`获得 · ${tasks.rewards}`);
+  if (tasks.skipped) lines.push(`缺少领奖字段 · ${tasks.skipped}`);
   if (tasks.expired) lines.push('会话失效，请重新进入会员积分页抓包');
   else if (tasks.browse) lines.push(`待浏览 · ${tasks.browse}（点通知打开积分页）`);
   notify(`${queryOnly ? '只读 · ' : ''}${sign}`, lines.join('\n'), tasks.expired || Boolean(tasks.browse));
